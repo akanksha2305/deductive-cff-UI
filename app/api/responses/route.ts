@@ -83,8 +83,9 @@ export async function POST(request: NextRequest) {
     });
 
     await appendResponses(outputRows);
-    const score = outputRows.filter((row) => row[15] === "TRUE").length;
-    return NextResponse.json({ success: true, score, total: outputRows.length });
+const score = outputRows.filter(
+  (row: (string | number)[]) => String(row[15]) === "TRUE"
+).length;    return NextResponse.json({ success: true, score, total: outputRows.length });
   } catch (error) {
     console.error("Response save error:", error);
     return NextResponse.json(
