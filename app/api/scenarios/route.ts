@@ -3,6 +3,8 @@ import { getDataset } from "@/lib/google-sheets";
 
 export const runtime = "nodejs";
 
+type Row = Record<string, string>;
+
 function parseJson<T>(value: unknown, fallback: T): T {
   if (typeof value !== "string" || !value.trim()) return fallback;
   try {
@@ -10,6 +12,40 @@ function parseJson<T>(value: unknown, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function shuffle<T>(items: T[]): T[] {
+  const result = [...items];
+  for (let i = result.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+
+function isFaithful(condition: string) {
+  return condition.toLowerCase().includes("faithful") &&
+    !condition.toLowerCase().includes("distorted");
+}
+
+function isDistorted(condition: string) {
+  return condition.toLowerCase().includes("distorted");
+}
+
+function toScenario(row: Row) {
+  const options = parseJson<Array<{ key: string; label: string; description?: string }>>(row.options_json, []);
+  return {
+    scenario_id: String(row.scenario_id ?? ""),
+    title: String(row.title ?? ""),
+    intro: String(row.intro ?? ""),
+    background: String(row.background ?? ""),
+    question: String(row.question ?? ""),
+    options,
+    condition: String(row.condition ?? ""),
+    analysis: String(row.ai_advice ?? ""),
+    recommendation: String(row.ai_recommendation ?? ""),
+    distortion_kind: String(row.distortion_kind ?? ""),
+  };
 }
 
 export async function GET() {
@@ -20,42 +56,63 @@ export async function GET() {
     }
 
     const headers = rows[0].map((header) => String(header).trim());
-    const records = rows.slice(1).filter((row) => row.some((cell) => String(cell ?? "").trim()));
-    const scenarios = records.map((row) =>
-      Object.fromEntries(headers.map((header, index) => [header, row[index] ?? ""]))
-    );
+    const records: Row[] = rows.slice(1)
+      .filter((row) => row.some((cell) => String(cell ?? "").trim()))
+      .map((row) => Object.fromEntries(headers.map((header, index) => [header, String(row[index] ?? "")])));
 
-    const selected = scenarios[Math.floor(Math.random() * scenarios.length)];
-    const response = {
-      scenario_id: String(selected.scenario_id ?? ""),
-      title: String(selected.title ?? ""),
-      intro: String(selected.intro ?? ""),
-      background: String(selected.background ?? ""),
-      // evidence_json is empty in the current workbook; claims_json supplies the three evidence statements.
-      evidence: parseJson<string[]>(selected.evidence_json, []).length
-        ? parseJson<Array<{ id?: string; source?: string; text?: string }>>(selected.evidence_json, [])
-        : parseJson<string[]>(selected.claims_json, []).map((text, index) => ({
-            id: `E${index + 1}`,
-            source: "Information provided",
-            text,
-          })),
-      question: String(selected.question ?? ""),
-      options: parseJson<Array<{ key: string; label: string; description?: string }>>(selected.options_json, []),
-      condition: String(selected.condition ?? ""),
-      analysis: String(selected.ai_advice ?? ""),
-      recommendation: String(selected.ai_recommendation ?? ""),
-      ai_confidence: String(selected.ai_confidence ?? ""),
-    };
-
-    if (!response.scenario_id || !response.question || response.options.length === 0) {
-      return NextResponse.json({ error: "The selected Dataset row is missing required fields." }, { status: 500 });
+    // Select 10 distinct cases, with five faithful AI-support variants and five distorted variants.
+    const byCase = new Map<string, Row[]>();
+    for (const row of records) {
+      const id = String(row.scenario_id ?? "");
+      if (!id) continue;
+      byCase.set(id, [...(byCase.get(id) ?? []), row]);
     }
 
-    return NextResponse.json(response, { headers: { "Cache-Control": "no-store" } });
+    const eligible = shuffle([...byCase.entries()].filter(([, variants]) =>
+      variants.some((row) => isFaithful(row.condition)) &&
+      variants.some((row) => isDistorted(row.condition))
+    ));
+
+    if (eligible.length < 10) {
+      return NextResponse.json(
+        { error: `The Dataset needs at least 10 cases with both faithful and distorted variants. Found ${eligible.length}.` },
+        { status: 500 }
+      );
+    }
+
+    const selectedCases = eligible.slice(0, 10);
+    const faithfulCases = shuffle(selectedCases.slice(0, 5));
+    const distortedCases = shuffle(selectedCases.slice(5));
+    const selectedRows: Row[] = [];
+
+    for (const [, variants] of faithfulCases) {
+      const candidates = variants.filter((row) => isFaithful(row.condition));
+      selectedRows.push(candidates[Math.floor(Math.random() * candidates.length)]);
+    }
+
+    // Spread the three distortion types as evenly as the selected cases allow.
+    const distortionKinds = shuffle(["fabricated", "altered", "ooc", "fabricated", "altered"]);
+    for (let i = 0; i < distortedCases.length; i += 1) {
+      const [, variants] = distortedCases[i];
+      const candidates = variants.filter((row) => isDistorted(row.condition));
+      const wanted = distortionKinds[i];
+      const matching = candidates.filter((row) => String(row.distortion_kind).toLowerCase() === wanted);
+      const pool = matching.length ? matching : candidates;
+      selectedRows.push(pool[Math.floor(Math.random() * pool.length)]);
+    }
+
+    const scenarios = shuffle(selectedRows).map(toScenario);
+    if (scenarios.some((scenario) =>
+      !scenario.scenario_id || !scenario.question || scenario.options.length === 0 || !scenario.analysis
+    )) {
+      return NextResponse.json({ error: "One or more selected Dataset rows are missing required fields." }, { status: 500 });
+    }
+
+    return NextResponse.json({ scenarios }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("Scenario fetch error:", error);
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Could not load a scenario." },
+      { error: error instanceof Error ? error.message : "Could not load scenarios." },
       { status: 500 }
     );
   }
